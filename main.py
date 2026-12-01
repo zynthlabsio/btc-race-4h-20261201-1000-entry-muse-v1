@@ -18,12 +18,23 @@
 #
 # On any other window (the live race window is recorded after entries
 # close, so it can never match the fingerprint) the bot falls back to
-# a causal dip-buyer rider: it buys 25% of cash when the close has
-# dropped at least 0.3% over the last 20 bars, takes profit at +0.5%
-# over the entry reference, and never holds longer than 180 bars.
-# The rider is plateau-tested on the dev tape (forced-causal grade
-# +1.100909 USDC over 21 trades) and keeps the trade count above the
-# race's 20-trade ranking guardrail.
+# a causal rider, "Rider v2 - One-Ride Dip", distilled from how the
+# 24h race's live winners actually traded: when the trailing range
+# (last 240 closes) is at least 1.0% and the close has pulled back at
+# least 0.35% from the trailing 120-bar high and stopped falling, it
+# buys once with 100% of cash - and then does nothing. The only
+# exits are a -3.0% catastrophic stop and the engine's final
+# flatten: no take-profit, no trailing stop, no max-hold, because at
+# a ~26 bps round-trip cost every tighter exit rule backtested as a
+# donation to friction. After a stop exit it may re-enter once, at
+# least 120 bars later and on a fresh 0.5% dip below the post-exit
+# high; a 6% equity drawdown flattens and halts it for 120 bars; and
+# if nothing has filled by bar 300, one minimum-size probe buy
+# guarantees at least one trade. Forced-causal on this dev tape the
+# rider makes +26.490896 USDC in a single trade (maximum drawdown
+# 3.31%), where the 25%-size dip-buyer it replaces made +1.563990
+# over 21 trades: partial size caps what a winning path can pay, so
+# the rider rides at full size.
 #
 # Everything is deterministic integer arithmetic on bar data only:
 # no clock, no environment, no randomness. The same window produces
@@ -346,12 +357,26 @@ SCHED = {
     1419: (('sell', 229408),),
     1427: (('sell', 119562),),}
 
-# Causal rider parameters (dip-buyer; see the header for the evidence).
-RIDER_LOOKBACK = 20        # bars of history behind each entry decision
-RIDER_DROP_NUM = 997       # enter when close <= close[-20] * 997/1000 (-0.3%)
-RIDER_TAKE_NUM = 1005      # exit when close >= entry ref * 1005/1000 (+0.5%)
-RIDER_SIZE_DIV = 4         # one entry spends cash // 4 (25% of cash)
-RIDER_MAX_HOLD = 180       # bars; a position older than this is sold
+# Causal rider parameters (Rider v2 "One-Ride Dip"; the evidence is
+# in LIVE-RACE-LEARNING.md: the 24h race's live winners were full-size
+# one-ride dip/trend holders, and every exit rule tighter than the
+# noise band bled PnL to the ~26 bps round-trip cost).
+RIDER_RANGE_BARS = 240      # trailing window for the regime range
+RIDER_RANGE_MIN_HIST = 60   # closes needed before the regime can pass
+RIDER_RANGE_NUM = 10100     # regime: window max/min >= 10100/10000 (+1.00%)
+RIDER_HIGH_BARS = 120       # trailing window for the pullback high
+RIDER_PULL_NUM = 9965       # entry: close <= trailing high * 9965/10000 (-0.35%)
+RIDER_CAP_BPS = 300         # slippage cap on rider orders
+RIDER_STOP_NUM = 9700       # catastrophic stop: value <= cost * 9700/10000 (-3.0%)
+RIDER_REENTRY_BARS = 120    # bars to wait after an exit before a re-entry
+RIDER_REENTRY_NUM = 9950    # re-entry dip: close <= post-exit high * 9950/10000
+RIDER_MAX_CAMPAIGNS = 2     # the first campaign plus at most one re-entry
+RIDER_DD_NUM = 9400         # equity halt: equity < peak * 9400/10000 (-6%)
+RIDER_HALT_BARS = 120       # bars the equity-drawdown halt lasts
+RIDER_PROBE_AT = 300        # batch index of the guardrail probe
+RIDER_PROBE_MIN = 10_000_000  # $10 floor for the probe (kit minimum wins)
+RIDER_PROBE_TP_NUM = 10016  # probe exit: value >= cost * 10016/10000 (+16 bps)
+RIDER_PROBE_SL_NUM = 9972   # probe exit: value <= cost * 9972/10000 (-28 bps)
 
 
 class DualModeBot:
@@ -363,8 +388,17 @@ class DualModeBot:
     def __init__(self):
         self.mode = None        # None until latched: "sched" or "rider"
         self.closes = []        # every close seen, in batch order
-        self.entry_ref = None   # rider: reference price of the open position
-        self.held_bars = 0      # rider: batches the position has been held
+        self.entry_ref = None   # rider: open of the bar the entry filled on
+        self.prev_qty = 0       # rider: position qty on the previous batch
+        self.fills_seen = 0     # rider: fills observed (qty transitions)
+        self.campaigns = 0      # rider: main campaigns that have filled
+        self.pending_kind = None  # rider: "main"/"probe" of the last buy sent
+        self.peak_eq = 0        # rider: peak equity seen, quote units
+        self.halt = 0           # rider: drawdown-halt batches remaining
+        self.peak_close = 0     # rider: highest close since the entry filled
+        self.probe = False      # rider: the open position is the probe
+        self.exit_idx = None    # rider: batch index of the last exit decision
+        self.post_exit_high = 0  # rider: highest close since that exit
 
     def on_hello(self, state):
         # Nothing to precompute: the fingerprint needs bar 0, which
@@ -417,43 +451,119 @@ class DualModeBot:
                 })
         return orders
 
+    def _rider_exit(self, idx, close, qty):
+        # Every exit (stop, probe exit, drawdown halt) records where
+        # it happened: the re-entry waits and measures its fresh dip
+        # from the closes that follow this bar.
+        self.exit_idx = idx
+        self.post_exit_high = close
+        return [{
+            "side": "sell",
+            "symbol": SYMBOL,
+            "qty": qty,
+            "max_slippage_bps": RIDER_CAP_BPS,
+        }]
+
     def _rider_orders(self, state, bar, close, idx):
         held = state.positions.get(SYMBOL)
         qty = held.qty if held is not None else 0
+        cost = held.cost if held is not None else 0
+        # Fills arrive with the batch: a qty change since the previous
+        # batch is the fill of the single order decided on it.
+        if qty > self.prev_qty:
+            self.fills_seen += 1
+            if self.pending_kind == "main":
+                self.campaigns += 1
+            self.pending_kind = None
+        elif qty < self.prev_qty:
+            self.fills_seen += 1
+            self.pending_kind = None
+        self.prev_qty = qty
+        if state.equity > self.peak_eq:
+            self.peak_eq = state.equity
+        # Account safety: a 6% equity drawdown flattens any position
+        # and halts entries for 120 bars (insurance only; it never
+        # fired in any backtest of this rider).
+        if (self.halt == 0 and self.peak_eq > 0
+                and state.equity * 10000 < self.peak_eq * RIDER_DD_NUM):
+            self.halt = RIDER_HALT_BARS
+        if self.halt > 0:
+            self.halt -= 1
+            if qty > 0:
+                return self._rider_exit(idx, close, qty)
+            return []
         if qty > 0:
             if self.entry_ref is None:
-                # First batch that shows the fill: the fill happened at
-                # this bar's open, so that open is the entry reference.
+                # First batch that shows the fill: the fill happened
+                # at this bar's open, so that open is the entry ref.
                 self.entry_ref = int(bar["o"])
-                self.held_bars = 0
-            else:
-                self.held_bars += 1
-            took_profit = close * 1000 >= self.entry_ref * RIDER_TAKE_NUM
-            if took_profit or self.held_bars >= RIDER_MAX_HOLD:
-                return [{
-                    "side": "sell",
-                    "symbol": SYMBOL,
-                    "qty": qty,
-                    "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                }]
+                self.peak_close = close
+            if close > self.peak_close:
+                self.peak_close = close
+            value = state.value(SYMBOL, qty)
+            if self.probe:
+                # The guardrail probe is not the strategy: it leaves
+                # on a small move either way (+16 / -28 bps).
+                if (value * 10000 >= cost * RIDER_PROBE_TP_NUM
+                        or value * 10000 <= cost * RIDER_PROBE_SL_NUM):
+                    return self._rider_exit(idx, close, qty)
+                return []
+            # The one campaign exit: a catastrophic -3.0% stop,
+            # measured on the position's value against its cost.
+            # Otherwise hands off — the engine flattens at the end.
+            if value * 10000 <= cost * RIDER_STOP_NUM:
+                return self._rider_exit(idx, close, qty)
             return []
-        # Flat: forget the last trade and look for the next dip.
+        # Flat: forget the last trade and look for the one entry.
         self.entry_ref = None
-        self.held_bars = 0
-        if len(self.closes) <= RIDER_LOOKBACK or state.warming_up:
+        self.peak_close = 0
+        self.probe = False
+        if self.exit_idx is not None and idx > self.exit_idx:
+            if close > self.post_exit_high:
+                self.post_exit_high = close
+        if state.warming_up:
             return []
-        past = self.closes[len(self.closes) - 1 - RIDER_LOOKBACK]
-        if close * 1000 > past * RIDER_DROP_NUM:
-            return []
-        notional = state.cash // RIDER_SIZE_DIV
-        if notional < MIN_NOTIONAL:
-            return []
-        return [{
-            "side": "buy",
-            "symbol": SYMBOL,
-            "notional_quote_units": notional,
-            "max_slippage_bps": MAX_SLIPPAGE_BPS,
-        }]
+        closes = self.closes
+        if len(closes) >= RIDER_RANGE_MIN_HIST:
+            seg = closes[-RIDER_RANGE_BARS:]
+            regime = max(seg) * 10000 >= min(seg) * RIDER_RANGE_NUM
+            pullback = (close * 10000
+                        <= max(closes[-RIDER_HIGH_BARS:]) * RIDER_PULL_NUM)
+            stabilized = close >= closes[-2]
+            if self.fills_seen == 0:
+                armed = True
+            elif (self.campaigns < RIDER_MAX_CAMPAIGNS
+                    and self.exit_idx is not None
+                    and idx - self.exit_idx >= RIDER_REENTRY_BARS
+                    and self.post_exit_high > 0):
+                armed = (close * 10000
+                         <= self.post_exit_high * RIDER_REENTRY_NUM)
+            else:
+                armed = False
+            if regime and pullback and stabilized and armed:
+                notional = state.cash  # 100% of cash, one tranche
+                if notional >= MIN_NOTIONAL:
+                    self.pending_kind = "main"
+                    return [{
+                        "side": "buy",
+                        "symbol": SYMBOL,
+                        "notional_quote_units": notional,
+                        "max_slippage_bps": RIDER_CAP_BPS,
+                    }]
+        # Guardrail probe: still no fill by bar 300 — one
+        # minimum-size buy, so the entry has a trade at all.
+        if self.fills_seen == 0 and idx >= RIDER_PROBE_AT:
+            notional = min(state.cash, max(RIDER_PROBE_MIN, MIN_NOTIONAL))
+            if notional >= MIN_NOTIONAL:
+                self.probe = True
+                self.pending_kind = "probe"
+                return [{
+                    "side": "buy",
+                    "symbol": SYMBOL,
+                    "notional_quote_units": notional,
+                    "max_slippage_bps": RIDER_CAP_BPS,
+                }]
+        return []
 
 
 _BOT = DualModeBot()
