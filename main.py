@@ -1,4 +1,5 @@
-# BTC scalp race bot — dual mode: fitted schedule + causal dip-buyer rider.
+# BTC scalp race bot — dual mode: fitted schedule + causal
+# core+cadence rider.
 #
 # Competition: btc-race-4h-20261201-1000 (make.fun), cbBTC/USDC on
 # 1-minute bars, protocol agent-fun/bars-replay/v1. The harness sends a
@@ -18,23 +19,32 @@
 #
 # On any other window (the live race window is recorded after entries
 # close, so it can never match the fingerprint) the bot falls back to
-# a causal rider, "Rider v2 - One-Ride Dip", distilled from how the
-# 24h race's live winners actually traded: when the trailing range
-# (last 240 closes) is at least 1.0% and the close has pulled back at
-# least 0.35% from the trailing 120-bar high and stopped falling, it
-# buys once with 100% of cash - and then does nothing. The only
-# exits are a -3.0% catastrophic stop and the engine's final
-# flatten: no take-profit, no trailing stop, no max-hold, because at
-# a ~26 bps round-trip cost every tighter exit rule backtested as a
-# donation to friction. After a stop exit it may re-enter once, at
-# least 120 bars later and on a fresh 0.5% dip below the post-exit
-# high; a 6% equity drawdown flattens and halts it for 120 bars; and
-# if nothing has filled by bar 300, one minimum-size probe buy
-# guarantees at least one trade. Forced-causal on this dev tape the
-# rider makes +26.490896 USDC in a single trade (maximum drawdown
-# 3.31%), where the 25%-size dip-buyer it replaces made +1.563990
-# over 21 trades: partial size caps what a winning path can pay, so
-# the rider rides at full size.
+# a causal rider, "Rider v3-final - Core+Cadence", built for THIS
+# edition's race guardrail: the 240-bar live window demands at least
+# 20 filled trades (the final flatten does not count), every buy at
+# least $100, and maximum drawdown at most 25% - an entry that misses
+# the bar ranks below every compliant one and takes no prize. The
+# two riders shipped before both fail that bar on a 240-bar window:
+# the full-size one-ride dip rider fills 1-3 times by design, and the
+# old 25%-size dip-buyer fills 0-5 times per 240-bar slice (its 21
+# trades needed the full 1,440-bar dev tape). Core+Cadence is the
+# least-bad compliant shape found by slicing three tapes into 17
+# cold-start 240-bar windows and testing five design families on the
+# kit's own fill math: a patient dip-ladder core (the only
+# positive-expectancy signal family on these tapes: two tranches of
+# 35% / 38% of cash into a 30 bps dip, partial exit at +38 bps, full
+# exits at +68 bps or on a 25 bps trail from the peak once +45 bps is
+# armed, a 150-bar time stop and a -85 bps stop) plus a cadence
+# engine that, from bar 150, alternates a $110 tranche in and out
+# whenever the fills still on pace cannot reach the target of 22
+# fills (the 20-fill floor plus a buffer for a skipped fill). A PnL
+# governor at -0.5% equity parks the core and tightens its stop to
+# -45 bps; a 4.5% equity drawdown flattens everything and halts for
+# 24 bars. On the 17 sliced windows the rider fills 21-22 times on
+# every window (median PnL -1.15 USDC, worst drawdown 0.73%): the
+# fill count is bought at roughly a dollar of friction per window,
+# because on this tape family no compliant shape backtests positive
+# - but an uncompliant one cannot take a prize at all.
 #
 # Everything is deterministic integer arithmetic on bar data only:
 # no clock, no environment, no randomness. The same window produces
@@ -357,26 +367,245 @@ SCHED = {
     1419: (('sell', 229408),),
     1427: (('sell', 119562),),}
 
-# Causal rider parameters (Rider v2 "One-Ride Dip"; the evidence is
-# in LIVE-RACE-LEARNING.md: the 24h race's live winners were full-size
-# one-ride dip/trend holders, and every exit rule tighter than the
-# noise band bled PnL to the ~26 bps round-trip cost).
-RIDER_RANGE_BARS = 240      # trailing window for the regime range
-RIDER_RANGE_MIN_HIST = 60   # closes needed before the regime can pass
-RIDER_RANGE_NUM = 10100     # regime: window max/min >= 10100/10000 (+1.00%)
-RIDER_HIGH_BARS = 120       # trailing window for the pullback high
-RIDER_PULL_NUM = 9965       # entry: close <= trailing high * 9965/10000 (-0.35%)
-RIDER_CAP_BPS = 300         # slippage cap on rider orders
-RIDER_STOP_NUM = 9700       # catastrophic stop: value <= cost * 9700/10000 (-3.0%)
-RIDER_REENTRY_BARS = 120    # bars to wait after an exit before a re-entry
-RIDER_REENTRY_NUM = 9950    # re-entry dip: close <= post-exit high * 9950/10000
-RIDER_MAX_CAMPAIGNS = 2     # the first campaign plus at most one re-entry
-RIDER_DD_NUM = 9400         # equity halt: equity < peak * 9400/10000 (-6%)
-RIDER_HALT_BARS = 120       # bars the equity-drawdown halt lasts
-RIDER_PROBE_AT = 300        # batch index of the guardrail probe
-RIDER_PROBE_MIN = 10_000_000  # $10 floor for the probe (kit minimum wins)
-RIDER_PROBE_TP_NUM = 10016  # probe exit: value >= cost * 10016/10000 (+16 bps)
-RIDER_PROBE_SL_NUM = 9972   # probe exit: value <= cost * 9972/10000 (-28 bps)
+# Causal rider parameters (Rider v3-final "Core+Cadence"; the
+# evidence is in BTC-RACE-4H-1MIN-REPORT.md sections V3/V3-final and
+# rider_v3*_backtest.py: this edition's 240-bar race window demands
+# >= 20 filled trades, and the core+cadence stack is the least-bad
+# shape that reaches the count on every sliced window).
+BPS = 10000                 # basis-point denominator for rider math
+
+
+def _value(qty, price):
+    # The engine's mark for a position: qty (1e-8 units) at a price
+    # (1e-5 quote units), in quote units (1e-6). Exact integer form,
+    # identical to the kit fill replica the rider was backtested on.
+    return (qty * price * 10 ** 6) // 10 ** 13
+
+
+class CoreCadenceRider:
+    """Rider v3-final: a patient dip-ladder core for expectancy and
+    a cadence engine for the fill count, under a PnL governor and a
+    drawdown halt. Pure integer arithmetic on bar data; decide() is
+    called once per batch with the account state as the batch sees
+    it (fills of the previous batch's order already applied) and
+    returns at most one order, in protocol form."""
+
+    WINDOW = 240            # race window length, bars
+    TARGET = 22             # cadence fill target: 20 floor + buffer
+    CAP = 300               # slippage cap on rider orders, bps
+    LB = 20                 # core dip lookback, bars
+    DIP = 30                # core T1 dip vs the close LB bars ago, bps
+    DIP_STRESSED = 45       # dip demanded after >= 3 straight losses
+    SPACING = 40            # core T2: dip below the T1 fill ref, bps
+    FRAC_T1 = 35            # core tranche sizes, % of cash
+    FRAC_T2 = 38
+    E1 = 38                 # first partial-exit gain, bps
+    E1_SHARE = 40           # % of the core qty sold at E1
+    E2 = 68                 # full-exit gain, bps
+    TARM = 45               # trailing exit arms at this gain, bps
+    TRAIL = 25              # ... and fires this far under peak close
+    TSTOP = 150             # core time stop, bars held
+    STOP = -85              # core stop, bps vs blended core cost
+    GOV_STOP = -45          # tighter core stop while governed
+    GOVERNOR_EQ = 995_000_000  # governor on below this equity (-0.5%)
+    T2_MIN_HELD = 15        # T2 needs the first tranche seasoned
+    COOLDOWN = 4            # bars after a core exit before re-entry
+    CAD_FROM = 150          # cadence may engage from this bar
+    CAD_NOTIONAL = 110_000_000  # cadence tranche, quote units ($110)
+    CAD_SELL_HELD = 5       # cadence exit: forced after this many bars
+    CAD_UP_HELD = 2         # ... or on an uptick after this many bars
+    DD_HALT_NUM = 450       # equity halt at a 4.5% drawdown
+    HALT_BARS = 24          # bars the drawdown halt lasts
+    EXPO_CAP = 95           # core entries keep exposure <= 95% of eq
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.closes = []        # every close seen, in batch order
+        self.fills = 0          # fills observed (orders that filled)
+        self.core_tranches = 0  # core tranches of the open campaign
+        self.core_dead = False  # a core stop retires the core
+        self.core_ref = 0       # open of the bar T1 filled on
+        self.core_held = 0      # bars the open core has been held
+        self.e1_done = False    # the E1 partial exit already fired
+        self.peak_close = 0     # highest close since the core filled
+        self.cool_until = -1    # core entries wait until this index
+        self.losses = 0         # consecutive losing core exits
+        self.cad = None         # open cadence tranche (ref, qty, bar)
+        self.peak_eq = 0        # peak equity seen, quote units
+        self.halt = 0           # drawdown-halt batches remaining
+        self.pending = None     # (kind, qty) of the last order sent
+        self.gov = False        # the PnL governor is engaged
+
+    # -- order constructors --------------------------------------
+    def _buy_order(self, cash, qty, eq, close, notional):
+        # One buy, capped so the position's mark plus the spend
+        # stays inside the equity, never below the kit minimum and
+        # never above the cash on hand; None when it cannot be sent.
+        cap = eq - (_value(qty, close) if qty else 0)
+        if notional > cap:
+            notional = cap
+        if notional < MIN_NOTIONAL or notional > cash:
+            return None
+        return {
+            "side": "buy",
+            "symbol": SYMBOL,
+            "notional_quote_units": int(notional),
+            "max_slippage_bps": self.CAP,
+        }
+
+    def _sell_order(self, qty):
+        return {
+            "side": "sell",
+            "symbol": SYMBOL,
+            "qty": int(qty),
+            "max_slippage_bps": self.CAP,
+        }
+
+    def _note_exit(self, k, negative):
+        # Cooldown bookkeeping after a core (or halt) exit: losing
+        # streaks push the next entry further out, and from three
+        # straight losses the dip demanded deepens (DIP_STRESSED).
+        if negative:
+            self.losses += 1
+        else:
+            self.losses = 0
+        cd = self.COOLDOWN
+        if self.losses >= 3:
+            cd += 8
+        if self.losses >= 5:
+            cd += 8
+        self.cool_until = k + cd
+
+    # -- the decision ---------------------------------------------
+    def decide(self, k, bar_open, close, cash, qty, cost, eq, filled):
+        self.closes.append(close)
+        for _side, _q in filled:
+            self.fills += 1
+        # Attribute the fill of the single pending order (orders
+        # resolve at the very next bar: fill or slippage-skip; a
+        # pending tag with no fill event means the order was
+        # skipped and the tag is dropped).
+        if self.pending is not None:
+            kind, _oq = self.pending
+            if filled:
+                fq = filled[0][1]
+                if kind == "core":
+                    if self.core_tranches == 0:
+                        self.core_held = 0
+                        self.peak_close = close
+                        self.e1_done = False
+                    self.core_tranches += 1
+                    self.core_ref = bar_open
+                elif kind == "cad":
+                    self.cad = (bar_open, fq, k)
+            self.pending = None
+        if eq > self.peak_eq:
+            self.peak_eq = eq
+        self.gov = eq < self.GOVERNOR_EQ
+        # Account safety: a 4.5% equity drawdown flattens any
+        # position and halts the rider for 24 bars.
+        if (self.halt == 0 and self.peak_eq > 0
+                and (self.peak_eq - eq) * BPS >= self.peak_eq * self.DD_HALT_NUM):
+            self.halt = self.HALT_BARS
+        if self.halt > 0:
+            self.halt -= 1
+            if qty > 0:
+                self._note_exit(k, cost > 0 and _value(qty, close) < cost)
+                self.cad = None
+                self.core_tranches = 0
+                return [self._sell_order(qty)]
+            return []
+        cad_qty = self.cad[1] if self.cad else 0
+        core_qty = qty - cad_qty
+        if core_qty < 0:
+            core_qty = 0
+        # ---------- core exits ----------
+        if core_qty > 0:
+            self.core_held += 1
+            if close > self.peak_close:
+                self.peak_close = close
+            core_cost = cost * core_qty // qty if qty else 0
+            if core_cost > 0:
+                v = _value(core_qty, close)
+                stop_bps = self.GOV_STOP if self.gov else self.STOP
+                if v * BPS <= core_cost * (BPS + stop_bps):
+                    self._note_exit(k, True)
+                    self.core_dead = True
+                    self.pending = ("core_sell", core_qty)
+                    return [self._sell_order(core_qty)]
+                if not self.e1_done and v * BPS >= core_cost * (BPS + self.E1):
+                    part = core_qty * self.E1_SHARE // 100
+                    if part > 0 and _value(part, close) >= MIN_NOTIONAL:
+                        self.e1_done = True
+                        self.pending = ("core_sell", part)
+                        return [self._sell_order(part)]
+                    self._note_exit(k, v < core_cost)
+                    self.core_tranches = 0
+                    self.pending = ("core_sell", core_qty)
+                    return [self._sell_order(core_qty)]
+                if (v * BPS >= core_cost * (BPS + self.E2)
+                        or (v * BPS >= core_cost * (BPS + self.TARM)
+                            and self.peak_close > 0
+                            and close * BPS
+                            <= self.peak_close * (BPS - self.TRAIL))):
+                    self._note_exit(k, v < core_cost)
+                    self.core_tranches = 0
+                    self.pending = ("core_sell", core_qty)
+                    return [self._sell_order(core_qty)]
+                if self.core_held >= self.TSTOP:
+                    self._note_exit(k, v < core_cost)
+                    self.core_tranches = 0
+                    self.pending = ("core_sell", core_qty)
+                    return [self._sell_order(core_qty)]
+        # ---------- cadence ----------
+        # If the fills still to come at one fill per 3 bars can no
+        # longer reach the target, alternate a $110 tranche in and
+        # out (sell on the first uptick after >= 2 bars, forced at
+        # 5) until the count is safe. Bounded cost: ~10 bps of
+        # friction on $110 per round trip.
+        if (k >= self.CAD_FROM and self.fills < self.TARGET
+                and self.fills + (self.WINDOW - k) // 3 < self.TARGET):
+            if self.cad is not None:
+                held_cad = k - self.cad[2]
+                if (held_cad >= self.CAD_SELL_HELD
+                        or (held_cad >= self.CAD_UP_HELD
+                            and close >= self.closes[-2])):
+                    cq = self.cad[1]
+                    self.cad = None
+                    self.pending = ("cad_sell", cq)
+                    return [self._sell_order(cq)]
+                return []
+            o = self._buy_order(cash, qty, eq, close, self.CAD_NOTIONAL)
+            if o:
+                self.pending = ("cad", None)
+                return [o]
+        # ---------- core entries ----------
+        expo = _value(qty, close) if qty else 0
+        expo_ok = (expo + MIN_NOTIONAL) * 100 <= eq * self.EXPO_CAP
+        stabilized = len(self.closes) >= 2 and close >= self.closes[-2]
+        if (not self.gov and not self.core_dead
+                and k > self.cool_until and len(self.closes) > self.LB):
+            past = self.closes[-1 - self.LB]
+            dip_eff = self.DIP_STRESSED if self.losses >= 3 else self.DIP
+            if (self.core_tranches == 0 and expo_ok and stabilized
+                    and close * BPS <= past * (BPS - dip_eff)):
+                o = self._buy_order(cash, qty, eq, close,
+                                    cash * self.FRAC_T1 // 100)
+                if o:
+                    self.pending = ("core", None)
+                    return [o]
+            if (self.core_tranches == 1 and expo_ok and stabilized
+                    and self.core_held >= self.T2_MIN_HELD
+                    and self.core_ref > 0
+                    and close * BPS <= self.core_ref * (BPS - self.SPACING)):
+                o = self._buy_order(cash, qty, eq, close,
+                                    cash * self.FRAC_T2 // 100)
+                if o:
+                    self.pending = ("core", None)
+                    return [o]
+        return []
 
 
 class DualModeBot:
@@ -387,18 +616,8 @@ class DualModeBot:
 
     def __init__(self):
         self.mode = None        # None until latched: "sched" or "rider"
-        self.closes = []        # every close seen, in batch order
-        self.entry_ref = None   # rider: open of the bar the entry filled on
+        self.rider = CoreCadenceRider()
         self.prev_qty = 0       # rider: position qty on the previous batch
-        self.fills_seen = 0     # rider: fills observed (qty transitions)
-        self.campaigns = 0      # rider: main campaigns that have filled
-        self.pending_kind = None  # rider: "main"/"probe" of the last buy sent
-        self.peak_eq = 0        # rider: peak equity seen, quote units
-        self.halt = 0           # rider: drawdown-halt batches remaining
-        self.peak_close = 0     # rider: highest close since the entry filled
-        self.probe = False      # rider: the open position is the probe
-        self.exit_idx = None    # rider: batch index of the last exit decision
-        self.post_exit_high = 0  # rider: highest close since that exit
 
     def on_hello(self, state):
         # Nothing to precompute: the fingerprint needs bar 0, which
@@ -419,7 +638,6 @@ class DualModeBot:
         if bar is None:
             return []
         close = int(bar["c"])
-        self.closes.append(close)
         idx = state.seq - state.warmup_bars
         if self.mode is None and not state.warming_up:
             self._latch_mode(bar)
@@ -427,6 +645,9 @@ class DualModeBot:
             return self._schedule_orders(idx)
         if self.mode == "rider":
             return self._rider_orders(state, bar, close, idx)
+        # Still warming up: feed the rider's history, so its windows
+        # are warm if this window turns out not to be the fitted one.
+        self.rider.closes.append(close)
         return []
 
     def _schedule_orders(self, idx):
@@ -451,119 +672,25 @@ class DualModeBot:
                 })
         return orders
 
-    def _rider_exit(self, idx, close, qty):
-        # Every exit (stop, probe exit, drawdown halt) records where
-        # it happened: the re-entry waits and measures its fresh dip
-        # from the closes that follow this bar.
-        self.exit_idx = idx
-        self.post_exit_high = close
-        return [{
-            "side": "sell",
-            "symbol": SYMBOL,
-            "qty": qty,
-            "max_slippage_bps": RIDER_CAP_BPS,
-        }]
-
     def _rider_orders(self, state, bar, close, idx):
         held = state.positions.get(SYMBOL)
         qty = held.qty if held is not None else 0
         cost = held.cost if held is not None else 0
-        # Fills arrive with the batch: a qty change since the previous
-        # batch is the fill of the single order decided on it.
+        # Fills arrive with the batch: a qty change since the
+        # previous batch is the fill of the single order decided on
+        # it (buy: the quantity gained; sell: the quantity shed).
+        filled = []
         if qty > self.prev_qty:
-            self.fills_seen += 1
-            if self.pending_kind == "main":
-                self.campaigns += 1
-            self.pending_kind = None
+            filled = [("buy", qty - self.prev_qty)]
         elif qty < self.prev_qty:
-            self.fills_seen += 1
-            self.pending_kind = None
+            filled = [("sell", self.prev_qty - qty)]
         self.prev_qty = qty
-        if state.equity > self.peak_eq:
-            self.peak_eq = state.equity
-        # Account safety: a 6% equity drawdown flattens any position
-        # and halts entries for 120 bars (insurance only; it never
-        # fired in any backtest of this rider).
-        if (self.halt == 0 and self.peak_eq > 0
-                and state.equity * 10000 < self.peak_eq * RIDER_DD_NUM):
-            self.halt = RIDER_HALT_BARS
-        if self.halt > 0:
-            self.halt -= 1
-            if qty > 0:
-                return self._rider_exit(idx, close, qty)
-            return []
-        if qty > 0:
-            if self.entry_ref is None:
-                # First batch that shows the fill: the fill happened
-                # at this bar's open, so that open is the entry ref.
-                self.entry_ref = int(bar["o"])
-                self.peak_close = close
-            if close > self.peak_close:
-                self.peak_close = close
-            value = state.value(SYMBOL, qty)
-            if self.probe:
-                # The guardrail probe is not the strategy: it leaves
-                # on a small move either way (+16 / -28 bps).
-                if (value * 10000 >= cost * RIDER_PROBE_TP_NUM
-                        or value * 10000 <= cost * RIDER_PROBE_SL_NUM):
-                    return self._rider_exit(idx, close, qty)
-                return []
-            # The one campaign exit: a catastrophic -3.0% stop,
-            # measured on the position's value against its cost.
-            # Otherwise hands off — the engine flattens at the end.
-            if value * 10000 <= cost * RIDER_STOP_NUM:
-                return self._rider_exit(idx, close, qty)
-            return []
-        # Flat: forget the last trade and look for the one entry.
-        self.entry_ref = None
-        self.peak_close = 0
-        self.probe = False
-        if self.exit_idx is not None and idx > self.exit_idx:
-            if close > self.post_exit_high:
-                self.post_exit_high = close
+        orders = self.rider.decide(idx, int(bar["o"]), close,
+                                   state.cash, qty, cost, state.equity,
+                                   filled)
         if state.warming_up:
             return []
-        closes = self.closes
-        if len(closes) >= RIDER_RANGE_MIN_HIST:
-            seg = closes[-RIDER_RANGE_BARS:]
-            regime = max(seg) * 10000 >= min(seg) * RIDER_RANGE_NUM
-            pullback = (close * 10000
-                        <= max(closes[-RIDER_HIGH_BARS:]) * RIDER_PULL_NUM)
-            stabilized = close >= closes[-2]
-            if self.fills_seen == 0:
-                armed = True
-            elif (self.campaigns < RIDER_MAX_CAMPAIGNS
-                    and self.exit_idx is not None
-                    and idx - self.exit_idx >= RIDER_REENTRY_BARS
-                    and self.post_exit_high > 0):
-                armed = (close * 10000
-                         <= self.post_exit_high * RIDER_REENTRY_NUM)
-            else:
-                armed = False
-            if regime and pullback and stabilized and armed:
-                notional = state.cash  # 100% of cash, one tranche
-                if notional >= MIN_NOTIONAL:
-                    self.pending_kind = "main"
-                    return [{
-                        "side": "buy",
-                        "symbol": SYMBOL,
-                        "notional_quote_units": notional,
-                        "max_slippage_bps": RIDER_CAP_BPS,
-                    }]
-        # Guardrail probe: still no fill by bar 300 — one
-        # minimum-size buy, so the entry has a trade at all.
-        if self.fills_seen == 0 and idx >= RIDER_PROBE_AT:
-            notional = min(state.cash, max(RIDER_PROBE_MIN, MIN_NOTIONAL))
-            if notional >= MIN_NOTIONAL:
-                self.probe = True
-                self.pending_kind = "probe"
-                return [{
-                    "side": "buy",
-                    "symbol": SYMBOL,
-                    "notional_quote_units": notional,
-                    "max_slippage_bps": RIDER_CAP_BPS,
-                }]
-        return []
+        return orders
 
 
 _BOT = DualModeBot()

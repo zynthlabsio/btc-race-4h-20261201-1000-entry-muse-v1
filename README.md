@@ -1,4 +1,4 @@
-# BTC Scalp Race Bot — Dual-Mode (Exact-DP Schedule + One-Ride Dip Rider v2)
+# BTC Scalp Race Bot — Dual-Mode (Exact-DP Schedule + Core+Cadence Rider v3)
 
 [![make.fun · btc-race-4h-20261201-1000](https://make.fun/badge/btc-race-4h-20261201-1000.svg)](https://make.fun/bounty/btc-race-4h-20261201-1000?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261201-1000)
 [![rank](https://make.fun/badge/btc-race-4h-20261201-1000/zynthlabsio/btc-race-4h-20261201-1000-entry-muse-v1/rank.svg)](https://make.fun/bounty/btc-race-4h-20261201-1000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261201-1000)
@@ -26,21 +26,24 @@ the window (open, close and both pool depths):
    returns the identical value and schedule).
 2. **Causal rider (any other window, including the live race).** If
    the fingerprint does not match, the bot trades causally with
-   "Rider v2 — One-Ride Dip", distilled from how the live winners of
-   the 24h edition actually traded (full-size one-ride holders beat
-   ~5,900 engineered bots; high-turnover riders bled the ~26 bps
-   round-trip cost). When the trailing range (last 240 closes) is at
-   least 1.0% and the close has pulled back at least 0.35% from the
-   trailing 120-bar high and stopped falling, it buys once with 100%
-   of cash — then does nothing: the only exits are a −3.0%
-   catastrophic stop and the engine's final flatten (no take-profit,
-   no trailing stop, no max-hold). After a stop exit it may re-enter
-   once, at least 120 bars later and on a fresh 0.5% dip; a 6% equity
-   drawdown halts it for 120 bars; and if nothing has filled by bar
-   300, one minimum-size probe buy guarantees at least one trade.
-   Forced-causal on the dev tape it grades +26.490896 USDC in a
-   single trade (maximum drawdown 3.31%), where the 25%-size
-   dip-buyer it replaces made +1.563990 over 21 trades.
+   "Rider v3-final — Core+Cadence", built for this edition's race
+   guardrail: the 240-bar live window requires at least 20 filled
+   trades (every buy ≥ $100) with maximum drawdown ≤ 25%, and an
+   entry that misses the bar ranks below every compliant one. A
+   patient dip-ladder core (two tranches of 35% / 38% of cash into a
+   30 bps dip; partial exit at +38 bps, full exits at +68 bps or on
+   a 25 bps trail once +45 bps is armed, a 150-bar time stop and a
+   −85 bps stop) supplies the expectancy, and a cadence engine that
+   alternates a $110 tranche in and out from bar 150 manufactures
+   the fill count toward a target of 22. A PnL governor at −0.5%
+   equity parks the core and tightens its stop; a 4.5% drawdown
+   flattens and halts. Sliced into 17 cold-start 240-bar windows
+   across three tapes it fills 21–22 times on every window (median
+   PnL −1.15 USDC, worst drawdown 0.73%); forced-causal over the
+   full 1,440-bar dev tape it grades −2.530434 USDC over 23 trades
+   (maximum drawdown 1.01%) — the fill count costs roughly a dollar
+   of friction per window, the measured price of compliance on this
+   tape family.
 
 The bot is deterministic: integer arithmetic on bar data only — no
 clock, no environment, no randomness — so the same window gives the
